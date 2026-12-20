@@ -1,0 +1,16 @@
+name: train
+description: Lift and activity tracker
+publish_to: none
+version: 1.0.0+1
+
+environment:
+  sdk: ">=3.3.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  geolocator: ^13.0.0
+  path_provider: ^2.1.0
+
+flutter:
+  uses-material-design: true

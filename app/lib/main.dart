@@ -69,6 +69,8 @@ class Store extends ChangeNotifier {
   List<Map<String, dynamic>> templates = [], logs = [], acts = [];
   List<String> exercises = [];
   late File _f;
+  Map<String, dynamic> cfg = {};
+  Set<String> synced = {};
 
   static const defaults = [
     'Squat', 'Bench Press', 'Deadlift', 'Overhead Press', 'Barbell Row', 'Pull Up',
@@ -89,6 +91,8 @@ class Store extends ChangeNotifier {
         logs = _l(m['logs']);
         acts = _l(m['acts']);
         exercises = List<String>.from((m['exercises'] ?? []) as List);
+        cfg = Map<String, dynamic>.from((m['cfg'] ?? {}) as Map);
+        synced = Set<String>.from((m['synced'] ?? []) as List);
       }
     } catch (_) {}
     if (exercises.isEmpty) exercises = List<String>.from(defaults);
@@ -100,9 +104,217 @@ class Store extends ChangeNotifier {
       'logs': logs,
       'acts': acts,
       'exercises': exercises,
+      'cfg': cfg,
+      'synced': synced.toList(),
     }));
     notifyListeners();
   }
+}
+
+// ---------------- cloud sync (same Supabase project as the tracker website) ----------------
+class Cloud {
+  static String? _access;
+  static DateTime _exp = DateTime(2000);
+
+  static bool get on => ((Store.i.cfg['refresh'] ?? '') as String).isNotEmpty;
+
+  static Future<dynamic> _req(String method, String path,
+      {Object? body, Map<String, String>? headers, String? bearer}) async {
+    final base = (Store.i.cfg['url'] as String).replaceAll(RegExp(r'/+$'), '');
+    final c = HttpClient();
+    try {
+      final r = await c.openUrl(method, Uri.parse('$base$path'));
+      r.headers.set('apikey', Store.i.cfg['key'] as String);
+      r.headers.contentType = ContentType.json;
+      if (bearer != null) r.headers.set('Authorization', 'Bearer $bearer');
+      headers?.forEach((k, v) => r.headers.set(k, v));
+      if (body != null) r.add(utf8.encode(jsonEncode(body)));
+      final resp = await r.close();
+      final text = await resp.transform(utf8.decoder).join();
+      if (resp.statusCode >= 300) throw 'HTTP ${resp.statusCode}: $text';
+      return text.isEmpty ? null : jsonDecode(text);
+    } finally {
+      c.close();
+    }
+  }
+
+  static void _store(dynamic res) {
+    final r = res as Map<String, dynamic>;
+    _access = r['access_token'] as String;
+    _exp = DateTime.now().add(Duration(seconds: (r['expires_in'] as num).toInt() - 60));
+    Store.i.cfg['refresh'] = r['refresh_token'];
+    Store.i.cfg['uid'] = (r['user'] as Map)['id'];
+  }
+
+  static Future<void> signIn(String email, String pw) async {
+    final r = await _req('POST', '/auth/v1/token?grant_type=password', body: {'email': email, 'password': pw});
+    _store(r);
+  }
+
+  static void signOut() {
+    _access = null;
+    Store.i.cfg['refresh'] = '';
+    Store.i.cfg['uid'] = '';
+    Store.i.synced.clear();
+  }
+
+  static Future<String> _token() async {
+    if (_access != null && DateTime.now().isBefore(_exp)) return _access!;
+    final r = await _req('POST', '/auth/v1/token?grant_type=refresh_token', body: {'refresh_token': Store.i.cfg['refresh']});
+    _store(r);
+    await Store.i.save();
+    return _access!;
+  }
+
+  static Future<String> sync() async {
+    if (!on) return 'Not signed in';
+    try {
+      final tok = await _token();
+      final uid = Store.i.cfg['uid'];
+      final rows = <Map<String, dynamic>>[];
+      for (final l in Store.i.logs) {
+        final k = 'L${l['id']}';
+        if (Store.i.synced.contains(k)) continue;
+        rows.add({
+          'user_id': uid,
+          'id': k,
+          'kind': 'lift',
+          'start_ms': l['start'],
+          'summary': {
+            'name': l['name'],
+            'secs': ((l['end'] as num) - (l['start'] as num)) ~/ 1000,
+            'kg': volume(l),
+            'n': (l['ex'] as List).length,
+          },
+          'data': l,
+        });
+      }
+      for (final a in Store.i.acts) {
+        final k = 'A${a['id']}';
+        if (Store.i.synced.contains(k)) continue;
+        rows.add({
+          'user_id': uid,
+          'id': k,
+          'kind': 'act',
+          'start_ms': a['start'],
+          'summary': {'type': a['type'], 'secs': a['secs'], 'meters': a['meters']},
+          'data': a,
+        });
+      }
+      for (var i = 0; i < rows.length; i += 20) {
+        final chunk = rows.sublist(i, math.min(i + 20, rows.length));
+        await _req('POST', '/rest/v1/train_logs?on_conflict=user_id,id',
+            body: chunk, bearer: tok, headers: {'Prefer': 'resolution=merge-duplicates,return=minimal'});
+        for (final r in chunk) {
+          Store.i.synced.add(r['id'] as String);
+        }
+      }
+      await Store.i.save();
+      return rows.isEmpty ? 'Everything is already synced' : 'Synced ${rows.length} item${rows.length == 1 ? '' : 's'}';
+    } catch (e) {
+      return 'Sync failed: $e';
+    }
+  }
+
+  static Future<void> remove(String key) async {
+    Store.i.synced.remove(key);
+    if (!on) return;
+    try {
+      await _req('DELETE', '/rest/v1/train_logs?id=eq.$key', bearer: await _token());
+    } catch (_) {}
+  }
+}
+
+class SyncPage extends StatefulWidget {
+  const SyncPage({super.key});
+  @override
+  State<SyncPage> createState() => _SyncPageState();
+}
+
+class _SyncPageState extends State<SyncPage> {
+  final urlC = TextEditingController(),
+      keyC = TextEditingController(),
+      emC = TextEditingController(),
+      pwC = TextEditingController();
+  String msg = '';
+  bool busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final c = Store.i.cfg;
+    urlC.text = (c['url'] ?? '') as String;
+    keyC.text = (c['key'] ?? '') as String;
+    emC.text = (c['email'] ?? '') as String;
+  }
+
+  Future<void> _run(Future<String> Function() f) async {
+    setState(() {
+      busy = true;
+      msg = '';
+    });
+    String r;
+    try {
+      r = await f();
+    } catch (e) {
+      r = '$e';
+    }
+    if (mounted) {
+      setState(() {
+        busy = false;
+        msg = r;
+      });
+    }
+  }
+
+  Future<String> _signIn() async {
+    Store.i.cfg['url'] = urlC.text.trim();
+    Store.i.cfg['key'] = keyC.text.trim();
+    Store.i.cfg['email'] = emC.text.trim();
+    await Cloud.signIn(emC.text.trim(), pwC.text);
+    await Store.i.save();
+    final r = await Cloud.sync();
+    return 'Signed in. $r';
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const Text('Sync to tracker')),
+        body: ListView(padding: const EdgeInsets.all(16), children: [
+          const Text(
+              'Use the same Supabase project and login as your tracker website. Your lifts and activities then show up in its Train section.'),
+          const SizedBox(height: 12),
+          TextField(controller: urlC, decoration: const InputDecoration(labelText: 'Supabase project URL')),
+          TextField(controller: keyC, decoration: const InputDecoration(labelText: 'Publishable (anon) key')),
+          TextField(
+              controller: emC,
+              keyboardType: TextInputType.emailAddress,
+              decoration: const InputDecoration(labelText: 'Email')),
+          TextField(controller: pwC, obscureText: true, decoration: const InputDecoration(labelText: 'Password')),
+          const SizedBox(height: 16),
+          FilledButton(
+            onPressed: busy ? null : () => _run(_signIn),
+            child: Text(Cloud.on ? 'Sign in again and sync' : 'Sign in and sync'),
+          ),
+          if (Cloud.on) ...[
+            const SizedBox(height: 8),
+            OutlinedButton(onPressed: busy ? null : () => _run(Cloud.sync), child: const Text('Sync now')),
+            TextButton(
+              onPressed: busy
+                  ? null
+                  : () async {
+                      Cloud.signOut();
+                      await Store.i.save();
+                      if (mounted) setState(() => msg = 'Signed out');
+                    },
+              child: const Text('Sign out'),
+            ),
+          ],
+          const SizedBox(height: 12),
+          if (busy) const LinearProgressIndicator(),
+          Text(msg),
+        ]),
+      );
 }
 
 // ---------------- GPS tracker (keeps running with the screen locked) ----------------
@@ -222,6 +434,7 @@ class Tracker extends ChangeNotifier {
     }
     Store.i.acts.add({'id': startMs, 'type': type, 'start': startMs, 'secs': total, 'meters': m, 'pts': route});
     await Store.i.save();
+    Cloud.sync();
     return true;
   }
 }
@@ -325,6 +538,7 @@ Future<String?> pickExercise(BuildContext context) {
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Store.i.load();
+  Cloud.sync();
   runApp(const App());
 }
 
@@ -373,7 +587,13 @@ class LiftPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(title: const Text('Lift')),
+        appBar: AppBar(title: const Text('Lift'), actions: [
+          IconButton(
+            icon: const Icon(Icons.cloud_outlined),
+            tooltip: 'Sync to tracker',
+            onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const SyncPage())),
+          ),
+        ]),
         body: ListenableBuilder(
           listenable: Store.i,
           builder: (context, _) {
@@ -434,6 +654,7 @@ class LiftPage extends StatelessWidget {
                       onPressed: () async {
                         if (await confirmDlg(context, 'Delete this workout?')) {
                           s.logs.remove(l);
+                          Cloud.remove('L${l['id']}');
                           s.save();
                         }
                       },
@@ -635,6 +856,7 @@ class _WorkoutPageState extends State<WorkoutPage> {
     final now = DateTime.now().millisecondsSinceEpoch;
     Store.i.logs.add({'id': now, 'name': name, 'start': start.millisecondsSinceEpoch, 'end': now, 'ex': c['ex']});
     await Store.i.save();
+    Cloud.sync();
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(prs > 0 ? 'Workout saved. $prs new PR${prs > 1 ? 's' : ''}!' : 'Workout saved')));
@@ -1019,6 +1241,7 @@ class ActivityPage extends StatelessWidget {
             onPressed: () async {
               if (await confirmDlg(context, 'Delete this activity?')) {
                 Store.i.acts.remove(a);
+                Cloud.remove('A${a['id']}');
                 await Store.i.save();
                 if (context.mounted) Navigator.pop(context);
               }
